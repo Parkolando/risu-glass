@@ -1,7 +1,17 @@
-import { lauxlib, lua, lualib, to_luastring } from 'fengari';
+import type * as FengariNS from 'fengari';
 import { CharacterCard, ChatSession, Persona, RisuModule, TriggerScript } from '../types';
 import { parseCbs } from './cbs';
 import { generateId } from '../formats/binary';
+
+let cachedFengari: typeof FengariNS | null = null;
+function loadFengari(): typeof FengariNS {
+  if (!cachedFengari) {
+    // Lazy-loaded so startup never blocks or crashes if a JS runtime lacks Node globals
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    cachedFengari = require('fengari') as typeof FengariNS;
+  }
+  return cachedFengari;
+}
 
 export type LuaTriggerEvent = 'start' | 'input' | 'output' | 'manual' | 'display';
 
@@ -21,7 +31,8 @@ export interface LuaExecutionResult {
   errors: string[];
 }
 
-function pushJsValue(L: unknown, value: unknown): void {
+function pushJsValue(f: typeof FengariNS, L: unknown, value: unknown): void {
+  const { lua, to_luastring } = f;
   if (value === null || value === undefined) {
     lua.lua_pushnil(L);
   } else if (typeof value === 'boolean') {
@@ -33,13 +44,13 @@ function pushJsValue(L: unknown, value: unknown): void {
   } else if (Array.isArray(value)) {
     lua.lua_newtable(L);
     value.forEach((item, index) => {
-      pushJsValue(L, item);
+      pushJsValue(f, L, item);
       lua.lua_rawseti(L, -2, index + 1);
     });
   } else if (typeof value === 'object') {
     lua.lua_newtable(L);
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      pushJsValue(L, v);
+      pushJsValue(f, L, v);
       lua.lua_setfield(L, -2, to_luastring(k));
     }
   } else {
@@ -47,7 +58,8 @@ function pushJsValue(L: unknown, value: unknown): void {
   }
 }
 
-function readArgString(L: unknown, idx: number): string {
+function readArgString(f: typeof FengariNS, L: unknown, idx: number): string {
+  const { lua } = f;
   const t = lua.lua_type(L, idx);
   if (t === lua.LUA_TSTRING || t === lua.LUA_TNUMBER) {
     return lua.lua_tojsstring(L, idx) ?? '';
@@ -58,18 +70,31 @@ function readArgString(L: unknown, idx: number): string {
   return '';
 }
 
-function registerFn(L: unknown, name: string, fn: (L: unknown) => number): void {
-  lua.lua_pushjsfunction(L, fn);
-  lua.lua_setglobal(L, to_luastring(name));
+function registerFn(f: typeof FengariNS, L: unknown, name: string, fn: (L: unknown) => number): void {
+  f.lua.lua_pushjsfunction(L, fn);
+  f.lua.lua_setglobal(L, f.to_luastring(name));
 }
 
-function sandboxLuaEnvironment(L: unknown): void {
-  // Remove dangerous OS/IO/package functions for mobile safety
-  const blocked = ['os', 'io', 'package', 'dofile', 'loadfile'];
-  for (const name of blocked) {
-    lua.lua_pushnil(L);
-    lua.lua_setglobal(L, to_luastring(name));
+function openSafeLuaLibs(f: typeof FengariNS, L: unknown): void {
+  const { lauxlib, lua, lualib, to_luastring } = f;
+  const safeLibs: Array<[string, unknown]> = [
+    ['_G', lualib.luaopen_base],
+    ['coroutine', lualib.luaopen_coroutine],
+    ['table', lualib.luaopen_table],
+    ['string', lualib.luaopen_string],
+    ['utf8', lualib.luaopen_utf8],
+    ['math', lualib.luaopen_math],
+  ];
+  for (const [name, loader] of safeLibs) {
+    lauxlib.luaL_requiref(L, to_luastring(name), loader, 1);
+    lua.lua_pop(L, 1);
   }
+  // Remove file-loading globals and replace print with a safe no-op
+  for (const blocked of ['dofile', 'loadfile']) {
+    lua.lua_pushnil(L);
+    lua.lua_setglobal(L, to_luastring(blocked));
+  }
+  registerFn(f, L, 'print', () => 0);
 }
 
 /**
@@ -110,79 +135,88 @@ export function runLuaScript(
     errors: [],
   };
 
+  let f: typeof FengariNS;
+  try {
+    f = loadFengari();
+  } catch (err) {
+    result.errors.push(`Lua engine unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    return result;
+  }
+
+  const { lauxlib, lua, to_luastring } = f;
   const L = lauxlib.luaL_newstate();
-  lualib.luaL_openlibs(L);
-  sandboxLuaEnvironment(L);
+  openSafeLuaLibs(f, L);
 
   const triggerId = 'risuglass_trigger';
 
   // RisuAI Lua API bindings (signature: fn(triggerId, ...args))
-  registerFn(L, 'getChatVar', (state) => {
-    const key = readArgString(state, 2);
+  registerFn(f, L, 'getChatVar', (state) => {
+    const key = readArgString(f, state, 2);
     const val = ctx.chat.scriptState[key] ?? 'null';
     lua.lua_pushstring(state, to_luastring(val));
     return 1;
   });
 
-  registerFn(L, 'setChatVar', (state) => {
-    const key = readArgString(state, 2);
-    const val = readArgString(state, 3);
+  registerFn(f, L, 'setChatVar', (state) => {
+    const key = readArgString(f, state, 2);
+    const val = readArgString(f, state, 3);
     if (key) {
       ctx.chat.scriptState[key] = val;
     }
     return 0;
   });
 
-  registerFn(L, 'getGlobalVar', (state) => {
-    const key = readArgString(state, 2);
+  registerFn(f, L, 'getGlobalVar', (state) => {
+    const key = readArgString(f, state, 2);
     const val = ctx.globalVars?.[key] ?? 'null';
     lua.lua_pushstring(state, to_luastring(val));
     return 1;
   });
 
-  registerFn(L, 'stopChat', () => {
+  registerFn(f, L, 'stopChat', () => {
     result.stopSending = true;
     return 0;
   });
 
-  registerFn(L, 'alertNormal', (state) => {
-    result.alerts.push(readArgString(state, 2));
+  registerFn(f, L, 'alertNormal', (state) => {
+    result.alerts.push(readArgString(f, state, 2));
     return 0;
   });
 
-  registerFn(L, 'alertError', (state) => {
-    result.alerts.push(`Error: ${readArgString(state, 2)}`);
+  registerFn(f, L, 'alertError', (state) => {
+    result.alerts.push(`Error: ${readArgString(f, state, 2)}`);
     return 0;
   });
 
-  registerFn(L, 'getChatLength', (state) => {
+  registerFn(f, L, 'getChatLength', (state) => {
     lua.lua_pushinteger(state, ctx.chat.messages.length);
     return 1;
   });
 
-  registerFn(L, 'getChat', (state) => {
+  registerFn(f, L, 'getChat', (state) => {
     const rawIdx = lua.lua_tointeger(state, 2);
     const idx = rawIdx < 0 ? ctx.chat.messages.length + rawIdx : rawIdx;
     const msg = ctx.chat.messages[idx];
     if (!msg) {
       lua.lua_pushnil(state);
     } else {
-      pushJsValue(state, { role: msg.role, data: msg.data, time: msg.time ?? 0 });
+      pushJsValue(f, state, { role: msg.role, data: msg.data, time: msg.time ?? 0 });
     }
     return 1;
   });
 
-  registerFn(L, 'getFullChat', (state) => {
+  registerFn(f, L, 'getFullChat', (state) => {
     pushJsValue(
+      f,
       state,
       ctx.chat.messages.map((m) => ({ role: m.role, data: m.data }))
     );
     return 1;
   });
 
-  registerFn(L, 'setChat', (state) => {
+  registerFn(f, L, 'setChat', (state) => {
     const rawIdx = lua.lua_tointeger(state, 2);
-    const val = readArgString(state, 3);
+    const val = readArgString(f, state, 3);
     const idx = rawIdx < 0 ? ctx.chat.messages.length + rawIdx : rawIdx;
     if (ctx.chat.messages[idx]) {
       ctx.chat.messages[idx].data = val;
@@ -190,9 +224,9 @@ export function runLuaScript(
     return 0;
   });
 
-  registerFn(L, 'addChat', (state) => {
-    const roleRaw = readArgString(state, 2);
-    const val = readArgString(state, 3);
+  registerFn(f, L, 'addChat', (state) => {
+    const roleRaw = readArgString(f, state, 2);
+    const val = readArgString(f, state, 3);
     const role = roleRaw === 'user' ? 'user' : roleRaw === 'system' ? 'system' : 'char';
     ctx.chat.messages.push({
       id: generateId('msg'),
@@ -203,7 +237,7 @@ export function runLuaScript(
     return 0;
   });
 
-  registerFn(L, 'removeChat', (state) => {
+  registerFn(f, L, 'removeChat', (state) => {
     const rawIdx = lua.lua_tointeger(state, 2);
     const idx = rawIdx < 0 ? ctx.chat.messages.length + rawIdx : rawIdx;
     if (idx >= 0 && idx < ctx.chat.messages.length) {
@@ -212,22 +246,22 @@ export function runLuaScript(
     return 0;
   });
 
-  registerFn(L, 'getCharacterDesc', (state) => {
+  registerFn(f, L, 'getCharacterDesc', (state) => {
     lua.lua_pushstring(state, to_luastring(ctx.character.desc ?? ''));
     return 1;
   });
 
-  registerFn(L, 'setCharacterDesc', (state) => {
-    ctx.character.desc = readArgString(state, 2);
+  registerFn(f, L, 'setCharacterDesc', (state) => {
+    ctx.character.desc = readArgString(f, state, 2);
     return 0;
   });
 
-  registerFn(L, 'getPersonaDesc', (state) => {
+  registerFn(f, L, 'getPersonaDesc', (state) => {
     lua.lua_pushstring(state, to_luastring(ctx.persona.personaPrompt ?? ''));
     return 1;
   });
 
-  registerFn(L, 'getCharacterLastMessage', (state) => {
+  registerFn(f, L, 'getCharacterLastMessage', (state) => {
     for (let i = ctx.chat.messages.length - 1; i >= 0; i--) {
       if (ctx.chat.messages[i].role === 'char') {
         lua.lua_pushstring(state, to_luastring(ctx.chat.messages[i].data));
@@ -238,7 +272,7 @@ export function runLuaScript(
     return 1;
   });
 
-  registerFn(L, 'getUserLastMessage', (state) => {
+  registerFn(f, L, 'getUserLastMessage', (state) => {
     for (let i = ctx.chat.messages.length - 1; i >= 0; i--) {
       if (ctx.chat.messages[i].role === 'user') {
         lua.lua_pushstring(state, to_luastring(ctx.chat.messages[i].data));
@@ -249,8 +283,8 @@ export function runLuaScript(
     return 1;
   });
 
-  registerFn(L, 'getLoreBooks', (state) => {
-    const search = readArgString(state, 2).toLowerCase();
+  registerFn(f, L, 'getLoreBooks', (state) => {
+    const search = readArgString(f, state, 2).toLowerCase();
     const all = [
       ...ctx.character.globalLore,
       ...ctx.chat.localLore,
@@ -260,6 +294,7 @@ export function runLuaScript(
       ? all.filter((l) => l.comment.toLowerCase().includes(search) || l.key.toLowerCase().includes(search))
       : all;
     pushJsValue(
+      f,
       state,
       matched.map((l) => ({
         key: l.key,
@@ -272,8 +307,8 @@ export function runLuaScript(
     return 1;
   });
 
-  registerFn(L, 'cbs', (state) => {
-    const raw = readArgString(state, 2);
+  registerFn(f, L, 'cbs', (state) => {
+    const raw = readArgString(f, state, 2);
     const parsed = parseCbs(raw, {
       charName: ctx.character.name,
       userName: ctx.persona.name || 'User',

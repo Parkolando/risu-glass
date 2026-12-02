@@ -9,7 +9,16 @@ import React from 'react';
 import { Platform, StyleProp, StyleSheet, View, ViewStyle } from 'react-native';
 import { GlassPalette } from '../../theme/tokens';
 
-const HAS_NATIVE_LIQUID_GLASS = Platform.OS === 'ios' && isLiquidGlassAvailable();
+function detectNativeLiquidGlass(): boolean {
+  if (Platform.OS !== 'ios') return false;
+  try {
+    return Boolean(isLiquidGlassAvailable());
+  } catch {
+    return false;
+  }
+}
+
+const HAS_NATIVE_LIQUID_GLASS = detectNativeLiquidGlass();
 
 export interface GlassSurfaceProps {
   children: React.ReactNode;

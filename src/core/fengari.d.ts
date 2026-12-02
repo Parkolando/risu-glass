@@ -31,9 +31,16 @@ declare module 'fengari' {
   export const lauxlib: {
     luaL_newstate(): unknown;
     luaL_dostring(L: unknown, s: Uint8Array): number;
+    luaL_requiref(L: unknown, modname: Uint8Array, openf: unknown, glb: number): void;
   };
   export const lualib: {
     luaL_openlibs(L: unknown): void;
+    luaopen_base: unknown;
+    luaopen_coroutine: unknown;
+    luaopen_table: unknown;
+    luaopen_string: unknown;
+    luaopen_utf8: unknown;
+    luaopen_math: unknown;
   };
   export function to_luastring(s: string): Uint8Array;
   export function to_jsstring(s: Uint8Array): string;

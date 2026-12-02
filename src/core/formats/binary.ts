@@ -1,18 +1,27 @@
+import { decodeUtf8Pure, encodeUtf8Pure } from '../../shims/runtimePolyfills';
+
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const BASE64_LOOKUP = new Uint8Array(128).fill(255);
 for (let i = 0; i < BASE64_CHARS.length; i++) {
   BASE64_LOOKUP[BASE64_CHARS.charCodeAt(i)] = i;
 }
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8');
-
 export function utf8Encode(text: string): Uint8Array {
-  return textEncoder.encode(text);
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text);
+  }
+  return encodeUtf8Pure(text);
 }
 
 export function utf8Decode(bytes: Uint8Array): string {
-  return textDecoder.decode(bytes);
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch {
+      return decodeUtf8Pure(bytes);
+    }
+  }
+  return decodeUtf8Pure(bytes);
 }
 
 export function base64Encode(bytes: Uint8Array): string {

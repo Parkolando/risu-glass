@@ -181,51 +181,61 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   hydrate: async () => {
     if (get().hydrated) return;
-    let characters = loadAllCharacters();
-    if (!characters.length) {
+    try {
+      let characters = loadAllCharacters();
+      if (!characters.length) {
+        const starter = createWelcomeCharacter();
+        saveCharacterRow(starter);
+        characters = [starter];
+      }
+
+      let presets = loadAllPresets();
+      if (!presets.length) {
+        savePresetRow(DEFAULT_PRESET_TEMPLATE);
+        presets = [DEFAULT_PRESET_TEMPLATE];
+      }
+
+      let personas = loadAllPersonas();
+      if (!personas.length) {
+        const def: Persona = { id: 'default-persona', name: 'User', personaPrompt: '' };
+        savePersonaRow(def);
+        personas = [def];
+      }
+
+      const modules = loadAllModules();
+      const apiKeys = await loadAllApiKeys();
+      const providerConfig = loadKv<ProviderConfig>('provider_config', DEFAULT_PROVIDER_CONFIG);
+      const activePresetId = loadKv<string>('active_preset_id', presets[0].id);
+      const activePersonaId = loadKv<string>('active_persona_id', personas[0].id);
+      const activeCharacterId = loadKv<string | null>('active_character_id', characters[0]?.id ?? null);
+      const themeMode = loadKv<ThemeMode>('theme_mode', 'system');
+
+      set({
+        hydrated: true,
+        characters,
+        modules,
+        presets,
+        personas,
+        apiKeys,
+        providerConfig,
+        activePresetId: presets.some((p) => p.id === activePresetId) ? activePresetId : presets[0].id,
+        activePersonaId: personas.some((p) => p.id === activePersonaId)
+          ? activePersonaId
+          : personas[0].id,
+        activeCharacterId: characters.some((c) => c.id === activeCharacterId)
+          ? activeCharacterId
+          : characters[0]?.id ?? null,
+        themeMode,
+      });
+    } catch (err) {
       const starter = createWelcomeCharacter();
-      saveCharacterRow(starter);
-      characters = [starter];
+      set({
+        hydrated: true,
+        characters: [starter],
+        activeCharacterId: starter.id,
+        statusBanner: `저장소 초기화 경고: ${err instanceof Error ? err.message : String(err)}`,
+      });
     }
-
-    let presets = loadAllPresets();
-    if (!presets.length) {
-      savePresetRow(DEFAULT_PRESET_TEMPLATE);
-      presets = [DEFAULT_PRESET_TEMPLATE];
-    }
-
-    let personas = loadAllPersonas();
-    if (!personas.length) {
-      const def: Persona = { id: 'default-persona', name: 'User', personaPrompt: '' };
-      savePersonaRow(def);
-      personas = [def];
-    }
-
-    const modules = loadAllModules();
-    const apiKeys = await loadAllApiKeys();
-    const providerConfig = loadKv<ProviderConfig>('provider_config', DEFAULT_PROVIDER_CONFIG);
-    const activePresetId = loadKv<string>('active_preset_id', presets[0].id);
-    const activePersonaId = loadKv<string>('active_persona_id', personas[0].id);
-    const activeCharacterId = loadKv<string | null>('active_character_id', characters[0]?.id ?? null);
-    const themeMode = loadKv<ThemeMode>('theme_mode', 'system');
-
-    set({
-      hydrated: true,
-      characters,
-      modules,
-      presets,
-      personas,
-      apiKeys,
-      providerConfig,
-      activePresetId: presets.some((p) => p.id === activePresetId) ? activePresetId : presets[0].id,
-      activePersonaId: personas.some((p) => p.id === activePersonaId)
-        ? activePersonaId
-        : personas[0].id,
-      activeCharacterId: characters.some((c) => c.id === activeCharacterId)
-        ? activeCharacterId
-        : characters[0]?.id ?? null,
-      themeMode,
-    });
   },
 
   clearBanner: () => set({ statusBanner: null }),
